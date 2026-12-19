@@ -11,13 +11,15 @@ list must stay aligned with the primary path.
 from __future__ import annotations
 
 import builtins
+import json
 import os
 import pickle
 import sys
 
 import pytest
 
-from tensorsentry import pickle_scan
+from tensorsentry import pickle_scan, scanner
+from tensorsentry.cli import main as cli_main
 
 
 @pytest.fixture
@@ -183,3 +185,130 @@ def test_evil_pickle_via_primary_path(evil_pickle):
     assert res.exploit == "suspect"
     assert res.tool in ("picklescan", "builtin")
     assert any("system" in f.qualname for f in res.findings if f.safety == "dangerous")
+
+
+# --- dotted dangerous globals (m18) -------------------------------------------
+
+@pytest.mark.parametrize(
+    ("module", "name", "expected"),
+    [
+        ("builtins", "eval", "dangerous"),
+        ("builtins", "exec", "dangerous"),
+        ("builtins", "compile", "dangerous"),
+        ("io", "open", "suspicious"),
+        ("os", "system", "dangerous"),
+        ("posix", "system", "dangerous"),
+        ("json", "loads", "innocuous"),
+    ],
+)
+def test_classify_dotted_globals(module, name, expected):
+    assert pickle_scan._classify(module, name) == expected
+
+
+def _write_eval_pickle(path, protocol=4):
+    with open(path, "wb") as f:
+        f.write(pickle.dumps(_SystemCall(builtins.eval, "1+1"), protocol=protocol))
+    return str(path)
+
+
+def test_fallback_flags_dotted_builtins_eval(no_picklescan, tmp_path):
+    """Dotted entries like builtins.eval must classify as dangerous, not fall
+    through to innocuous because the module is bare ``builtins``."""
+    p = _write_eval_pickle(tmp_path / "eval.pkl")
+    res = pickle_scan.scan_path(p)
+    assert res.tool == "builtin"
+    assert res.exploit == "suspect", (res.exploit, res.reason)
+    dangerous = [
+        f for f in res.findings
+        if f.module == "builtins" and f.name == "eval" and f.safety == "dangerous"
+    ]
+    assert dangerous, res.findings
+
+
+def test_fallback_dotted_eval_cli_exits_1(no_picklescan, tmp_path, capsys):
+    p = _write_eval_pickle(tmp_path / "eval.pkl")
+    rc = cli_main(["scan", "--json", p])
+    assert rc == 1
+    obj = json.loads(capsys.readouterr().out)
+    assert obj["exploit"] == "suspect"
+    assert obj["exploit_detail"]["tool"] == "builtin"
+
+
+def test_picklescan_error_delegates_dotted_eval_to_builtin(monkeypatch, tmp_path):
+    import picklescan.scanner as ps
+
+    p = _write_eval_pickle(tmp_path / "eval.pkl")
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("scanner crashed")
+
+    monkeypatch.setattr(ps, "scan_file_path", _boom)
+    res = pickle_scan.scan_path(p)
+    assert res.tool == "builtin"
+    assert res.exploit == "suspect", (res.exploit, res.reason)
+
+
+# --- unreadable pickle surfaces fail closed (m20) ------------------------------
+
+def test_fallback_unreadable_pickle_fails_closed(no_picklescan, tmp_path):
+    p = tmp_path / "poison.pkl"
+    with open(p, "wb") as f:
+        f.write(pickle.dumps(_SystemCall(os.system, "echo pwn")))
+    os.chmod(p, 0o000)
+    try:
+        res = pickle_scan.scan_path(str(p))
+        assert res.exploit == "suspect", (res.exploit, res.reason)
+        assert "cannot read" in res.reason and str(p) in res.reason
+        rep = scanner.scan(str(p), model_id=None)
+        assert rep.exploit == "suspect"
+        assert not rep.ok
+    finally:
+        os.chmod(p, 0o644)
+
+
+def test_fallback_dir_with_unreadable_pickle_fails_closed(no_picklescan, tmp_path, capsys):
+    d = tmp_path / "model"
+    d.mkdir()
+    p = d / "poison.pkl"
+    with open(p, "wb") as f:
+        f.write(pickle.dumps(_SystemCall(os.system, "echo pwn")))
+    os.chmod(p, 0o000)
+    try:
+        res = pickle_scan.scan_path(str(d))
+        assert res.exploit == "suspect", (res.exploit, res.reason)
+        assert "cannot read" in res.reason and str(p) in res.reason
+
+        rep = scanner.scan(str(d), model_id=None)
+        assert rep.exploit == "suspect"
+        assert not rep.ok
+
+        rc = cli_main(["scan", "--json", str(d)])
+        assert rc == 1
+        obj = json.loads(capsys.readouterr().out)
+        assert obj["exploit"] == "suspect"
+        assert str(p) in obj["exploit_detail"]["reason"]
+    finally:
+        os.chmod(p, 0o644)
+
+
+def test_fallback_unreadable_subdir_fails_closed(no_picklescan, tmp_path):
+    sub = tmp_path / "locked"
+    sub.mkdir()
+    p = sub / "poison.pkl"
+    with open(p, "wb") as f:
+        f.write(pickle.dumps(_SystemCall(os.system, "echo pwn")))
+    os.chmod(sub, 0o000)
+    try:
+        res = pickle_scan.scan_path(str(tmp_path))
+        assert res.exploit == "suspect", (res.exploit, res.reason)
+        assert "cannot read" in res.reason
+        assert "locked" in res.reason
+    finally:
+        os.chmod(sub, 0o755)
+
+
+def test_scan_path_missing_path_is_not_clean(tmp_path):
+    missing = str(tmp_path / "no-such-file.pkl")
+    res = pickle_scan.scan_path(missing)
+    assert res.exploit != "clean", res
+    assert "path not found" in res.reason

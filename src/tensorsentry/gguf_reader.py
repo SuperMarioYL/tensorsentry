@@ -66,9 +66,10 @@ class GGUFTensor:
 
     @property
     def shape(self) -> tuple[int, ...]:
-        # GGUF stores dims in reverse (nelem-first) order; expose as-is but
-        # expose ``shape`` alias matching safetensors convention callers expect.
-        return self.dims
+        # GGUF stores dims in reverse (nelem-first) order; normalize to the
+        # HF/safetensors convention (out_rank first, in_rank last) that the
+        # validator and expert census consume. ``dims`` keeps the raw order.
+        return tuple(reversed(self.dims))
 
     @property
     def ndim(self) -> int:

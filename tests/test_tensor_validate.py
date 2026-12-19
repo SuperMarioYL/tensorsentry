@@ -15,7 +15,7 @@ import sys
 
 import pytest
 
-from tensorsentry import safetensors_reader, scanner, tensor_validate
+from tensorsentry import gguf_reader, safetensors_reader, scanner, tensor_validate
 from tensorsentry.model_profiles import get_profile, list_profiles
 from tensorsentry.tensor_validate import (
     Anomaly,
@@ -318,3 +318,42 @@ def test_cli_empty_checkpoint_exits_nonzero(tmp_path, model_id):
     scan_proc = _run_cli("scan", "--model", model_id, path)
     assert scan_proc.returncode == 1
     assert "Traceback" not in scan_proc.stderr
+
+
+# --- GGUF ne[0]-first dims normalised to HF axis order (m17) --------------------
+
+def test_gguf_tensor_shape_normalized_to_hf_order(deepseek_gguf_spec_order):
+    """GGUFTensor.shape exposes HF/safetensors order (out_rank first) while
+    .dims keeps the raw GGUF ne[0]-first order on disk."""
+    h = gguf_reader.read_header(deepseek_gguf_spec_order)
+    experts = h.tensors["blk.0.ffn_gate_exps.weight"]
+    assert experts.dims == (7168, 14336, 256)
+    assert experts.shape == (256, 14336, 7168)
+    assert experts.ndim == 3
+    q_a = h.tensors["blk.0.attn_q_a.weight"]
+    assert q_a.dims == (7168, 1536)
+    assert q_a.shape == (1536, 7168)
+
+
+def test_validate_gguf_spec_order_dims_ok(deepseek_gguf_spec_order):
+    """A spec-conforming GGUF v3 (ne[0]-first dims) validates ok with
+    expert_count=256 and exits 0 for both validate and scan."""
+    report = scanner.validate("deepseek-v4", deepseek_gguf_spec_order)
+    assert report.source_format == "gguf"
+    assert report.structure == "ok", report.anomalies
+    assert report.structure_detail["anomalies"] == []
+    assert report.structure_detail["expert_count"] == 256
+
+    validate_proc = _run_cli("validate", "deepseek-v4", deepseek_gguf_spec_order)
+    assert validate_proc.returncode == 0, validate_proc.stderr
+    scan_proc = _run_cli("scan", "--model", "deepseek-v4", deepseek_gguf_spec_order)
+    assert scan_proc.returncode == 0, scan_proc.stderr
+
+
+def test_validate_gguf_hf_order_dims_flagged_malformed(deepseek_gguf_hf_order_control):
+    """Control: HF-order dims placed verbatim in the file are wrong GGUF
+    order, so the axis convention is enforced rather than accepted both ways."""
+    report = scanner.validate("deepseek-v4", deepseek_gguf_hf_order_control)
+    assert report.structure == "anomaly"
+    assert any("malformed_tensor" in a for a in report.anomalies), report.anomalies
+    assert not report.ok

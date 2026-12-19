@@ -130,8 +130,12 @@ def _gguf_string(buf: bytearray, s: str) -> None:
     buf += struct.pack("<Q", len(b)) + b
 
 
-def _write_gguf(path: str, tensors: dict, fields: dict | None = None) -> str:
-    """Write a minimal valid GGUF v3 file (metadata + tensor-info table; tiny data)."""
+def _write_gguf_raw(path: str, tensors: dict, fields: dict | None = None) -> str:
+    """Write a minimal valid GGUF v3 file with dims stored verbatim.
+
+    ``tensors`` values are ``(dtype, dims)`` in GGUF-spec ne[0]-first order;
+    use :func:`_write_gguf` when supplying HF/safetensors-order shapes.
+    """
     GGUF_MAGIC = b"GGUF"
     version = 3
     n_tensors = len(tensors)
@@ -178,6 +182,19 @@ def _write_gguf(path: str, tensors: dict, fields: dict | None = None) -> str:
     return path
 
 
+def _write_gguf(path: str, tensors: dict, fields: dict | None = None) -> str:
+    """Write a minimal valid GGUF v3 file from HF/safetensors-order shapes.
+
+    GGUF stores tensor dims ne[0]-first (reversed relative to the HF layout
+    the fixtures declare), so reverse each shape as it is serialized.
+    """
+    gguf_tensors = {
+        name: (dtype, tuple(reversed(dims)))
+        for name, (dtype, dims) in tensors.items()
+    }
+    return _write_gguf_raw(path, gguf_tensors, fields)
+
+
 # --- fixtures -------------------------------------------------------------------
 
 @pytest.fixture
@@ -213,10 +230,8 @@ def deepseek_safetensors_wrong_expert_count(tmp_path: Path) -> str:
     return _write_safetensors(str(p), _deepseek_v4_tensors(n_experts=255))
 
 
-@pytest.fixture
-def deepseek_gguf(tmp_path: Path) -> str:
-    """DeepSeek-V4 GGUF — batched experts (ffn_gate_exps shape[0]=256)."""
-    p = tmp_path / "deepseek-v4.gguf"
+def _deepseek_v4_gguf_tensors(n_experts: int = 256) -> dict:
+    """DeepSeek-V4 GGUF tensor-info table in HF/safetensors shape order."""
     HIDDEN = 7168
     tensors = {}
     for li in range(2):
@@ -226,13 +241,54 @@ def deepseek_gguf(tmp_path: Path) -> str:
         tensors[f"blk.{li}.attn_kv_a_mqa.weight"] = ("BF16", [576, HIDDEN])
         tensors[f"blk.{li}.attn_kv_a_norm.weight"] = ("BF16", [512])
         tensors[f"blk.{li}.attn_kv_b.weight"] = ("BF16", [32768, 512])
-        tensors[f"blk.{li}.ffn_gate_inp.weight"] = ("BF16", [256, HIDDEN])
-        tensors[f"blk.{li}.ffn_gate_exps.weight"] = ("BF16", [256, HIDDEN * 2, HIDDEN])
-        tensors[f"blk.{li}.ffn_down_exps.weight"] = ("BF16", [256, HIDDEN, HIDDEN * 2])
-        tensors[f"blk.{li}.ffn_up_exps.weight"] = ("BF16", [256, HIDDEN * 2, HIDDEN])
+        tensors[f"blk.{li}.ffn_gate_inp.weight"] = ("BF16", [n_experts, HIDDEN])
+        tensors[f"blk.{li}.ffn_gate_exps.weight"] = ("BF16", [n_experts, HIDDEN * 2, HIDDEN])
+        tensors[f"blk.{li}.ffn_down_exps.weight"] = ("BF16", [n_experts, HIDDEN, HIDDEN * 2])
+        tensors[f"blk.{li}.ffn_up_exps.weight"] = ("BF16", [n_experts, HIDDEN * 2, HIDDEN])
         tensors[f"blk.{li}.ffn_gate_shexp.weight"] = ("BF16", [HIDDEN * 2, HIDDEN])
     tensors["token_embd.weight"] = ("BF16", [257024, HIDDEN])
-    return _write_gguf(str(p), tensors, fields={"general.architecture": "deepseek", "general.name": "deepseek-v4"})
+    return tensors
+
+
+@pytest.fixture
+def deepseek_gguf(tmp_path: Path) -> str:
+    """DeepSeek-V4 GGUF — batched experts (ffn_gate_exps shape[0]=256)."""
+    p = tmp_path / "deepseek-v4.gguf"
+    return _write_gguf(
+        str(p),
+        _deepseek_v4_gguf_tensors(),
+        fields={"general.architecture": "deepseek", "general.name": "deepseek-v4"},
+    )
+
+
+@pytest.fixture
+def deepseek_gguf_spec_order(tmp_path: Path) -> str:
+    """DeepSeek-V4 GGUF written with GGUF-spec ne[0]-first dims on disk."""
+    HIDDEN = 7168
+    tensors = {
+        name: (dtype, tuple(reversed(dims)))
+        for name, (dtype, dims) in _deepseek_v4_gguf_tensors().items()
+    }
+    # Spot-check the literal on-disk spec-order dims the regression pins.
+    assert tensors["blk.0.attn_q_a.weight"][1] == (HIDDEN, 1536)
+    assert tensors["blk.0.ffn_gate_exps.weight"][1] == (HIDDEN, HIDDEN * 2, 256)
+    p = tmp_path / "deepseek-v4-spec-order.gguf"
+    return _write_gguf_raw(
+        str(p),
+        tensors,
+        fields={"general.architecture": "deepseek", "general.name": "deepseek-v4"},
+    )
+
+
+@pytest.fixture
+def deepseek_gguf_hf_order_control(tmp_path: Path) -> str:
+    """Negative control: HF-order dims written verbatim (wrong GGUF axis order)."""
+    p = tmp_path / "deepseek-v4-hf-order.gguf"
+    return _write_gguf_raw(
+        str(p),
+        _deepseek_v4_gguf_tensors(),
+        fields={"general.architecture": "deepseek"},
+    )
 
 
 @pytest.fixture

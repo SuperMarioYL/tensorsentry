@@ -99,10 +99,20 @@ def _looks_like_pickle(data: bytes) -> bool:
 def _classify(module: str, name: str) -> str:
     qual = f"{module}.{name}" if module else name
     for d in DANGEROUS_MODULES:
-        if module == d or module.startswith(d + ".") or qual.startswith(d + "."):
+        if (
+            module == d
+            or module.startswith(d + ".")
+            or qual == d
+            or qual.startswith(d + ".")
+        ):
             return "dangerous"
     for s in SUSPICIOUS_MODULES:
-        if module == s or module.startswith(s + ".") or qual.startswith(s + "."):
+        if (
+            module == s
+            or module.startswith(s + ".")
+            or qual == s
+            or qual.startswith(s + ".")
+        ):
             return "suspicious"
     return "innocuous"
 
@@ -204,6 +214,19 @@ def _disassemble_findings(stream: BinaryIO) -> list[PickleFinding]:
     return findings
 
 
+def _read_error_result(path: str) -> PickleResult:
+    """Fail closed for a pickle surface that could not be read or listed."""
+    return PickleResult(exploit="suspect", tool="builtin", reason=f"cannot read {path}")
+
+
+def _is_read_error(result: PickleResult) -> bool:
+    return (
+        result.exploit == "suspect"
+        and not result.findings
+        and result.reason.startswith("cannot read ")
+    )
+
+
 def _builtin_scan_file(path: str) -> PickleResult:
     try:
         with open(path, "rb") as f:
@@ -222,7 +245,8 @@ def _builtin_scan_file(path: str) -> PickleResult:
             f.seek(0)
             findings = _disassemble_findings(f)
     except OSError:
-        return PickleResult(exploit="clean", tool="builtin", reason=f"cannot read {path}")
+        # An unscanned pickle surface is not a clean verdict: fail closed.
+        return _read_error_result(path)
     dangerous = [f for f in findings if f.safety == "dangerous"]
     suspicious = [f for f in findings if f.safety == "suspicious"]
     if dangerous:
@@ -249,7 +273,11 @@ def _builtin_scan_file(path: str) -> PickleResult:
 def _builtin_scan(path: str) -> PickleResult:
     if os.path.isdir(path):
         results: list[PickleResult] = []
-        for root, _dirs, files in os.walk(path):
+
+        def _on_walk_error(exc: OSError) -> None:
+            results.append(_read_error_result(exc.filename or path))
+
+        for root, _dirs, files in os.walk(path, onerror=_on_walk_error):
             for fn in files:
                 if fn.endswith(_PICKLE_SUFFIXES):
                     results.append(_builtin_scan_file(os.path.join(root, fn)))
@@ -330,10 +358,19 @@ def _merge(results: list[PickleResult]) -> PickleResult:
     for r in results:
         findings.extend(r.findings)
     tool = results[0].tool
+    read_errors = [r.reason for r in results if _is_read_error(r)]
     if any(r.exploit == "suspect" for r in results):
         dangerous = [f for f in findings if f.safety in ("dangerous", "suspicious")]
-        names = ", ".join(sorted({f.qualname for f in dangerous})) or "see findings"
-        return PickleResult(exploit="suspect", tool=tool, scanned_files=scanned, infected_files=infected, findings=findings, reason=f"dangerous/suspicious globals: {names}")
+        names = ", ".join(sorted({f.qualname for f in dangerous}))
+        if names:
+            reason = f"dangerous/suspicious globals: {names}"
+            if read_errors:
+                reason += "; " + "; ".join(read_errors)
+        elif read_errors:
+            reason = "; ".join(read_errors)
+        else:
+            reason = "dangerous/suspicious globals: see findings"
+        return PickleResult(exploit="suspect", tool=tool, scanned_files=scanned, infected_files=infected, findings=findings, reason=reason)
     if findings:
         return PickleResult(exploit="pickle_found", tool=tool, scanned_files=scanned, infected_files=infected, findings=findings, reason="pickle(s) present, no dangerous globals")
     return PickleResult(exploit="clean", tool=tool, scanned_files=0, findings=findings, reason="no __reduce__ / code-exec tensors found")
@@ -346,7 +383,8 @@ def scan_path(path: str) -> PickleResult:
     fallback. A non-pickle weight file (safetensors/gguf) yields ``clean``.
     """
     if not os.path.exists(path):
-        return PickleResult(exploit="clean", tool="skipped", reason=f"path not found: {path}")
+        # An unscanned path must not report a clean exploit verdict.
+        return PickleResult(exploit="suspect", tool="skipped", reason=f"path not found: {path}")
     try:
         import picklescan  # noqa: F401  (probe availability)
     except ImportError:
