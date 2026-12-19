@@ -244,8 +244,10 @@ def validate_structure(
     naming; "gguf" uses the GGUF ``blk.*`` naming where a gguf_pattern is given).
 
     Validation rules:
-      * each required tensor spec must be satisfied (>= ``min_matches``),
-        per-layer for spec names containing a layer wildcard;
+      * each required tensor spec must be satisfied (>= ``min_matches``)
+        across the checkpoint; layer-scoped specs are also validated per
+        layer (so an empty or layer-less artifact is rejected, not passed
+        vacuously);
       * dtypes/shapes match the spec constraints;
       * per-layer completeness per spec category (mla / attention / moe):
         a layer that appears at all carries the full required set of each
@@ -279,16 +281,30 @@ def validate_structure(
                         layer=li,
                     )
                 )
-        # Coverage: a spec with no layer/rank wildcard is a global tensor
-        # (embed/norm) and must match at least once anywhere in the file.
+        # Coverage: every required spec must match at least ``min_matches``
+        # tensors across the whole checkpoint. Global specs (embed/norm) rely
+        # on this check; layer-scoped specs are also validated per layer
+        # below, but an empty or layer-less tensor set has no present layers
+        # for that walk, so the whole-checkpoint count is what rejects it
+        # instead of letting the per-layer loops run vacuously.
         is_global = "layers" not in pat and "blk" not in pat
-        if spec.min_matches > 0 and is_global and len(matches) < spec.min_matches:
-            anomalies.append(
-                Anomaly(
-                    code="missing_tensor",
-                    message=f"no tensor matches required global spec '{spec.logical_name}' (pattern: {pat})",
+        if spec.min_matches > 0 and len(matches) < spec.min_matches:
+            if is_global:
+                message = (
+                    f"no tensor matches required global spec "
+                    f"'{spec.logical_name}' (pattern: {pat})"
                 )
-            )
+            elif not matches:
+                message = (
+                    f"checkpoint carries no tensor matching required layer-scoped "
+                    f"spec '{spec.logical_name}' (pattern: {pat})"
+                )
+            else:
+                message = (
+                    f"only {len(matches)} tensor(s) match required spec "
+                    f"'{spec.logical_name}' (pattern: {pat}); need {spec.min_matches}"
+                )
+            anomalies.append(Anomaly(code="missing_tensor", message=message))
 
     # Collect the set of layers actually present in the checkpoint.
     if not layer_set:

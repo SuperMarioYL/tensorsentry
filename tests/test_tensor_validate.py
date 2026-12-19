@@ -7,7 +7,11 @@ projection, wrong lora rank, wrong expert count) is flagged.
 
 from __future__ import annotations
 
+import json
 import os
+import struct
+import subprocess
+import sys
 
 import pytest
 
@@ -241,3 +245,76 @@ def test_validate_gguf_wrong_expert_count(deepseek_gguf_wrong_experts):
     report = scanner.validate("deepseek-v4", deepseek_gguf_wrong_experts)
     assert report.structure == "anomaly"
     assert any("expert_count_mismatch" in a for a in report.anomalies), report.anomalies
+
+
+# --- empty / layer-less artifacts must not validate ok (m21) --------------------
+
+PROFILE_IDS = ("deepseek-v4", "kimi-k3", "qwen3.7")
+
+
+def _write_minimal_safetensors(path, tensors: dict) -> str:
+    header = {
+        name: {"dtype": dtype, "shape": list(shape), "data_offsets": [0, 1]}
+        for name, (dtype, shape) in tensors.items()
+    }
+    raw = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    raw += b" " * ((8 - len(raw) % 8) % 8)
+    path.write_bytes(struct.pack("<Q", len(raw)) + raw + b"\x00")
+    return str(path)
+
+
+def _empty_safetensors(tmp_path) -> str:
+    path = tmp_path / "empty.safetensors"
+    path.write_bytes(struct.pack("<Q", 2) + b"{}")  # valid 10-byte empty container
+    return str(path)
+
+
+def _zero_tensor_gguf(tmp_path) -> str:
+    path = tmp_path / "empty.gguf"
+    path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 0))
+    return str(path)
+
+
+def _run_cli(*args) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-m", "tensorsentry.cli", *args],
+        capture_output=True, text=True, env=dict(os.environ),
+    )
+
+
+@pytest.mark.parametrize("model_id", PROFILE_IDS)
+def test_validate_empty_safetensors_is_anomaly(tmp_path, model_id):
+    report = scanner.validate(model_id, _empty_safetensors(tmp_path))
+    assert report.structure == "anomaly"
+    assert any("missing_tensor" in a for a in report.anomalies), report.anomalies
+    assert not report.ok
+
+
+@pytest.mark.parametrize("model_id", PROFILE_IDS)
+def test_validate_layerless_header_is_anomaly(tmp_path, model_id):
+    path = _write_minimal_safetensors(
+        tmp_path / "lm_head.safetensors", {"lm_head.weight": ("BF16", [10, 10])}
+    )
+    report = scanner.validate(model_id, path)
+    assert report.structure == "anomaly"
+    assert any("missing_tensor" in a for a in report.anomalies), report.anomalies
+    assert not report.ok
+
+
+def test_validate_zero_tensor_gguf_is_anomaly(tmp_path):
+    report = scanner.validate("deepseek-v4", _zero_tensor_gguf(tmp_path))
+    assert report.source_format == "gguf"
+    assert report.structure == "anomaly"
+    assert any("missing_tensor" in a for a in report.anomalies), report.anomalies
+    assert not report.ok
+
+
+@pytest.mark.parametrize("model_id", PROFILE_IDS)
+def test_cli_empty_checkpoint_exits_nonzero(tmp_path, model_id):
+    path = _empty_safetensors(tmp_path)
+    validate_proc = _run_cli("validate", model_id, path)
+    assert validate_proc.returncode == 1
+    assert "Traceback" not in validate_proc.stderr
+    scan_proc = _run_cli("scan", "--model", model_id, path)
+    assert scan_proc.returncode == 1
+    assert "Traceback" not in scan_proc.stderr
