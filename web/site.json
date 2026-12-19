@@ -69,8 +69,14 @@
     "source": "https://github.com/SuperMarioYL/tensorsentry/blob/main/docs/demo-results.json",
     "steps": [
       {
-        "label": "Recorded run",
-        "body": "A tiny real F32 safetensors file and an explicit demo-only profile exercise header parsing and structural validation. No model-specific profile accuracy, exploit scan or provenance verification is claimed.",
+        "label": {
+          "en": "Recorded run",
+          "zh": "已录制运行"
+        },
+        "body": {
+          "en": "A tiny real F32 safetensors file and an explicit demo-only profile exercise header parsing and structural validation. No model-specific profile accuracy, exploit scan or provenance verification is claimed.",
+          "zh": "一个微型真实 F32 safetensors 文件与显式声明的演示专用配置，用于执行头解析与结构校验；不声称特定模型的配置准确性、漏洞利用扫描或来源验证。"
+        },
         "command": "PYTHONPATH=src python3 examples/presentation-demo.py",
         "output": "{\n  \"fixture_profile\": \"demo-linear\",\n  \"tensor_count\": 1,\n  \"valid_structure\": \"ok\",\n  \"empty_structure\": \"anomaly\",\n  \"missing_codes\": [\n    \"missing_tensor\"\n  ]\n}",
         "image": "/assets/presentation/demo-0-light.svg",
@@ -110,8 +116,8 @@
       "zh": "配置是仓库中的声明，需要与实际检查点架构核对；配置名称不等于当前厂商规格已获验证。"
     },
     {
-      "en": "A structural pass does not prove provenance, numerical correctness or absence of every exploit. Provenance verification is not implemented.",
-      "zh": "结构通过不证明来源、数值正确性或不存在所有攻击；来源验证尚未实现。"
+      "en": "A structural pass does not prove provenance, numerical correctness or absence of every exploit. Provenance verification is not implemented, and the pickle pass is static inspection; unreadable inputs fail closed as suspect rather than clean.",
+      "zh": "结构通过不证明来源、数值正确性或不存在所有攻击；来源验证尚未实现，pickle 扫描属于静态检查，不可读输入会按可疑（suspect）失败关闭，而不是报告为干净。"
     },
     {
       "en": "The demo uses a custom demo-only profile and a tiny valid tensor file. It does not evaluate real model weights or pickle detection.",
@@ -141,8 +147,8 @@
           "zh": "处理过程"
         },
         "body": {
-          "en": "Container readers expose a common tensor view. The structural validator applies TensorProfile requirements, including declared MoE and MLA constraints. The scanner combines structure with the pickle scanner adapter; provenance is currently a separate unimplemented stage.",
-          "zh": "容器读取器提供统一张量视图。结构验证器应用 TensorProfile 要求，包括声明的 MoE 与 MLA 约束。scanner 将结构结果与 pickle 扫描适配器组合；provenance 当前是独立的未实现阶段。"
+          "en": "The workflow reads metadata only: point at a weight container, parse tensor names, dtypes and shapes from its header, compare them with the declared profile, and report structural anomalies. The recorded example passes for its tiny tensor and reports a missing_tensor anomaly for an empty tensor set.",
+          "zh": "整个流程只读取元数据：指向权重容器，从头部解析张量名称、dtype 与 shape，与声明配置比较，并报告结构异常。录制示例中的微型张量通过检查，空张量集则报告 missing_tensor 异常。"
         },
         "image": {
           "light": "/assets/presentation/process-light.svg",
@@ -163,8 +169,8 @@
           "zh": "TensorSentry 的工作方式"
         },
         "body": {
-          "en": "Container readers expose a common tensor view. The structural validator applies TensorProfile requirements, including declared MoE and MLA constraints. The scanner combines structure with the pickle scanner adapter; provenance is currently a separate unimplemented stage.",
-          "zh": "容器读取器提供统一张量视图。结构验证器应用 TensorProfile 要求，包括声明的 MoE 与 MLA 约束。scanner 将结构结果与 pickle 扫描适配器组合；provenance 当前是独立的未实现阶段。"
+          "en": "Container readers expose a common tensor view: safetensors headers, GGUF metadata with dimensions normalized to the safetensors axis order, and sharded directories checked against model.safetensors.index.json. The structural validator applies TensorProfile requirements, including declared MoE and MLA constraints; a corrupt index, a shard named by the index but missing from disk, an empty or layer-less checkpoint, or a layer that keeps its router but loses its expert bank is reported as an anomaly instead of a pass. The scanner combines structure with the pickle scanner adapter, where unreadable inputs fail closed as suspect; provenance is currently a separate unimplemented stage.",
+          "zh": "容器读取器提供统一张量视图：safetensors 头部、已将维度归一化为 safetensors 轴序的 GGUF 元数据，以及依据 model.safetensors.index.json 检查的分片目录。结构验证器应用 TensorProfile 要求，包括声明的 MoE 与 MLA 约束；损坏的索引、索引声明但磁盘缺失的分片、空或缺少层张量的检查点、以及保留路由却丢失专家张量的层都会报告为异常而不是通过。scanner 将结构结果与 pickle 扫描适配器组合，其中不可读输入会按可疑（suspect）失败关闭；provenance 当前是独立的未实现阶段。"
         },
         "image": {
           "light": "/assets/presentation/architecture-light.svg",
@@ -209,8 +215,8 @@
           "zh": "配置"
         },
         "body": {
-          "en": "Select a registered profile only after comparing its assumptions with the actual model; an unknown profile id is rejected as a usage error. Per-layer completeness is checked for every category the profile declares, including the expert bank of a layer that keeps its router, and unreadable artifacts — including an index.json that names a shard missing from disk — surface as reader errors instead of passes or crashes. The Python API accepts an explicit TensorProfile, which the demo uses for a two-value F32 tensor. The header parser does not load a model into an inference runtime.",
-          "zh": "注册配置应在与实际模型假设核对后选择；未知的配置标识会被作为用法错误拒绝。逐层完整性会针对配置声明的每个类别检查，包括保留路由的层是否仍带有专家张量；不可读的工件（包括索引声明了磁盘上缺失的分片）以读取错误形式报告，而不是静默通过或崩溃。Python API 接受显式 TensorProfile，示例用它检查含两个 F32 值的张量。头解析器不会把模型加载进推理运行时。"
+          "en": "Select a registered profile only after comparing its assumptions with the actual model; an unknown profile id is rejected as a usage error. Per-layer completeness is checked for every category the profile declares, including the expert bank of a layer that keeps its router. GGUF dimensions are normalized to the safetensors axis order, and a corrupt or unreadable index is a reader error. An empty or layer-less checkpoint reports missing tensors, and validate treats a missing path or non-container input as a reader error. The built-in pickle fallback classifies exact dotted dangerous globals and fails closed as suspect on unreadable files or paths. The Python API accepts an explicit TensorProfile, which the demo uses for a two-value F32 tensor. The header parser does not load a model into an inference runtime.",
+          "zh": "注册配置应在与实际模型假设核对后选择；未知的配置标识会被作为用法错误拒绝。逐层完整性会针对配置声明的每个类别检查，包括保留路由的层是否仍带有专家张量。GGUF 维度会归一化为 safetensors 轴序，损坏或不可读的索引属于读取错误。空或缺少层张量的检查点会报告缺失张量，validate 会把缺失路径或非容器输入视为读取错误。内置 pickle 回退会识别精确的点分危险全局名，并在文件或路径不可读时按可疑（suspect）失败关闭。Python API 接受显式 TensorProfile，示例用它检查含两个 F32 值的张量。头解析器不会把模型加载进推理运行时。"
         }
       },
       {
