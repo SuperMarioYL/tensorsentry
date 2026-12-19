@@ -4,6 +4,56 @@ All notable changes to TensorSentry are documented here. Versions follow
 [semver](https://semver.org/); the format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.0] — 2026-12-20
+
+### Fixed
+
+- **Genuine GGUF checkpoints now validate structurally.** GGUF stores tensor
+  dimensions ne[0]-first, but `GGUFTensor.shape` returned them unchanged while
+  the validator applies HF/safetensors axis semantics, so a spec-conforming
+  GGUF v3 DeepSeek-V4 file reported rank mismatches on every 2-D tensor and
+  read the input width as the expert count. `GGUFTensor.shape` now returns HF
+  order (`tuple(reversed(self.dims))`) while `.dims` keeps the raw order; the
+  GGUF fixture writer emits GGUF-spec dims so the checked-in fixtures exercise
+  real files, and HF-order dims are flagged as malformed.
+- **The built-in pickle fallback classifies dotted dangerous globals.** Entries
+  such as `builtins.eval`, `builtins.exec` and `builtins.compile` fell through
+  to innocuous because `_classify` never tested the exact qualified name, so a
+  protocol-4 eval pickle verdicted `pickle_found` when picklescan was
+  unavailable or raised. Exact qualified names now match in both
+  `DANGEROUS_MODULES` and `SUSPICIOUS_MODULES`; bare module prefixes such as
+  `os` keep their existing semantics.
+- **A corrupt or unreadable `model.safetensors.index.json` is a reader error.**
+  A truncated, BOM-prefixed, non-object, non-dict-weight_map or permission-
+  denied index was treated as absent and fell back to no-index globbing, so an
+  incomplete shard set could validate `ok`. Only an absent index returns
+  `None`; any malformed index raises `SafetensorsError` naming the file, which
+  surfaces as a `reader_error` anomaly and a non-zero exit.
+- **An unreadable pickle fails closed.** With the built-in fallback active, a
+  permission-denied pickle returned `exploit: clean` and exit 0, and an
+  unreadable subdirectory was silently skipped by `os.walk`. Read failures now
+  yield `exploit: suspect` with a `cannot read <path>` reason, walk errors are
+  propagated via `onerror`, and merged results preserve the non-clean status.
+- **An empty or layer-less weight artifact is a structural anomaly.** A valid
+  zero-tensor safetensors container, a zero-tensor GGUF, or a header containing
+  only non-layer tensors validated `ok` for every profile because min_matches
+  coverage was skipped for layer-scoped specs. Required specs are now counted
+  across the whole checkpoint before the per-layer walk, emitting
+  `missing_tensor` anomalies when the total is below min_matches.
+- **A nonexistent path fails the programmatic API.** `scanner.scan` and
+  `scanner.validate` returned `unknown_profile` with a clean exploit verdict
+  for paths without a weight suffix, and `pickle_scan.scan_path` reported
+  `clean` for a missing path. Missing inputs now surface a `reader_error`
+  structure anomaly with `report.ok == False`, and `scan_path` reports a
+  non-clean skipped verdict.
+- **`validate` with an explicit profile fails on non-weight input.** A
+  directory containing only a pickle or a plain text file rendered
+  `overall: OK` and exited 0 because `unknown_profile` was exempt from the
+  failure gate. `Scanner.validate` now surfaces a `reader_error` structure
+  anomaly for a non-container, and `validate` exits non-zero whenever the
+  structure is not `ok` or anomalies are present. `scan`'s exploit-only
+  fallback without `--model` is unchanged.
+
 ## [0.4.0] — 2026-11-16
 
 ### Fixed

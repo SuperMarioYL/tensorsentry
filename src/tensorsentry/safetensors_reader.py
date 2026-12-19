@@ -171,18 +171,28 @@ def read_header(path: str) -> SafetensorsHeader:
 
 
 def _index_json(directory: str) -> dict[str, str] | None:
-    """Read a ``model.safetensors.index.json`` if present, mapping tensor name -> shard path."""
+    """Read a ``model.safetensors.index.json`` if present, mapping tensor name -> shard path.
+
+    Returns ``None`` only when no index file exists. An index that exists but
+    cannot be read or decoded, is not a JSON object, or lacks a dict
+    ``weight_map`` is a malformed index — raise instead of silently falling
+    back to no-index globbing, which would validate an incomplete shard set.
+    """
     idx = os.path.join(directory, "model.safetensors.index.json")
     if not os.path.isfile(idx):
         return None
     try:
         with open(idx, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return None
-    mapping = data.get("weight_map") if isinstance(data, dict) else None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SafetensorsError(f"malformed safetensors index {idx}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise SafetensorsError(f"malformed safetensors index {idx}: not a JSON object")
+    mapping = data.get("weight_map")
     if not isinstance(mapping, dict):
-        return None
+        raise SafetensorsError(
+            f"malformed safetensors index {idx}: weight_map is missing or not an object"
+        )
     return {str(k): os.path.join(directory, str(v)) for k, v in mapping.items()}
 
 

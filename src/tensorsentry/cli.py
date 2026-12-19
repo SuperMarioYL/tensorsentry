@@ -97,7 +97,9 @@ def validate_cmd(model: str, path: str, as_json: bool, quiet: bool) -> None:
     _require_profile(model)
     report = run_validate(model, path)
     _emit(report, as_json, quiet)
-    if not report.ok and report.structure != "unknown_profile":
+    # validate always runs against a registered profile after _require_profile,
+    # so anything other than a clean "ok" structure (or any anomaly) fails.
+    if report.structure != "ok" or report.anomalies:
         sys.exit(1)
 
 

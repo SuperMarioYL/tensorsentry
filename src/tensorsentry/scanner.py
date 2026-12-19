@@ -108,14 +108,22 @@ def _reader_error_structure(model_label: str, exc: Exception) -> StructureResult
 
 def validate(model_id: str, path: str) -> ScanReport:
     """m1 path: structure-only validation of one artifact against one profile."""
+    if not os.path.exists(path):
+        structure = _reader_error_structure(model_id, FileNotFoundError(f"path not found: {path}"))
+        return ScanReport.from_results(
+            path=path, model=model_id, source_format="unknown",
+            structure=structure, exploit=None, scanned_files=[path],
+        )
     try:
         loaded = load_tensors(path)
     except SourceFormatError as exc:
-        # Not a weight container at all — no structural verdict is possible.
-        return ScanReport(
+        # validate() always runs against an explicit profile, so a path that is
+        # not a weight container is a reader error — not a silent
+        # unknown_profile pass.
+        structure = _reader_error_structure(model_id, exc)
+        return ScanReport.from_results(
             path=path, model=model_id, source_format="unknown",
-            structure="unknown_profile", exploit="clean",
-            anomalies=[f"reader error: {exc}"],
+            structure=structure, exploit=None, scanned_files=[path],
         )
     except (safetensors_reader.SafetensorsError, gguf_reader.GGUFError, OSError) as exc:
         # The artifact claims a known weight format but is unparseable —
@@ -140,6 +148,16 @@ def scan(
     include_provenance: bool = False,
 ) -> ScanReport:
     """m2 path: combined structure + exploit (+ optional provenance) scan."""
+    if not os.path.exists(path):
+        structure = _reader_error_structure(
+            model_id or "(unknown)", FileNotFoundError(f"path not found: {path}")
+        )
+        exploit_result = scan_path(path)
+        return ScanReport.from_results(
+            path=path, model=model_id or "(unknown)", source_format="unknown",
+            structure=structure, exploit=exploit_result, scanned_files=[path],
+            provenance="unreachable",
+        )
     try:
         loaded = load_tensors(path)
     except SourceFormatError:

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -200,6 +202,136 @@ def test_cli_scan_incomplete_index_exits_nonzero(incomplete_index_dir):
     assert "Traceback" not in proc.stderr
 
 
+# --- corrupt / unreadable index.json (m19) -----------------------------------
+
+@pytest.mark.parametrize("variant", ["truncated", "bom", "not_object", "list_weight_map", "unreadable"])
+def test_corrupt_index_is_reader_error(incomplete_index_dir, tmp_path, variant):
+    """An index that exists but cannot be used must not fall back to no-index
+    globbing — it is a reader error naming the index file."""
+    d = tmp_path / f"corrupt-index-{variant}"
+    shutil.copytree(incomplete_index_dir, d)
+    idx = d / "model.safetensors.index.json"
+    valid = '{"weight_map": {"model.layers.0.self_attn.q_a_proj.weight": "model-00001-of-00002.safetensors"}}'
+    if variant == "truncated":
+        idx.write_text('{"weight_map": {"model.layers.0', encoding="utf-8")
+    elif variant == "bom":
+        idx.write_bytes(b"\xef\xbb\xbf" + valid.encode("utf-8"))
+    elif variant == "not_object":
+        idx.write_text("[]", encoding="utf-8")
+    elif variant == "list_weight_map":
+        idx.write_text('{"weight_map": []}', encoding="utf-8")
+    elif variant == "unreadable":
+        os.chmod(idx, 0o000)
+    try:
+        for rep in (
+            scanner.validate("deepseek-v4", str(d)),
+            scanner.scan(str(d), model_id="deepseek-v4"),
+        ):
+            assert rep.structure == "anomaly"
+            assert any(
+                "reader_error" in a and "model.safetensors.index.json" in a
+                for a in rep.anomalies
+            ), rep.anomalies
+            assert not rep.ok
+
+        proc = _run_cli("validate", "deepseek-v4", str(d))
+        assert proc.returncode == 1
+        assert "Traceback" not in proc.stderr
+        proc = _run_cli("scan", "--model", "deepseek-v4", str(d))
+        assert proc.returncode == 1
+        assert "Traceback" not in proc.stderr
+    finally:
+        if variant == "unreadable":
+            os.chmod(idx, 0o644)
+
+
+def test_directory_without_index_validates_present_shard_ok(deepseek_layer0_shard, tmp_path):
+    """No index file at all keeps the no-index globbing fallback and the
+    sharding-tolerant single-shard validation."""
+    d = tmp_path / "no-index-model"
+    d.mkdir()
+    shutil.copy(deepseek_layer0_shard, d / "model-00001-of-00002.safetensors")
+    assert not (d / "model.safetensors.index.json").exists()
+    rep = scanner.validate("deepseek-v4", str(d))
+    assert rep.structure == "ok", rep.anomalies
+    assert rep.ok
+
+
+# --- nonexistent programmatic path (m22) --------------------------------------
+
+@pytest.mark.parametrize("suffix", ["", ".safetensors", ".gguf"])
+def test_missing_path_is_reader_error(tmp_path, suffix):
+    """A nonexistent path must be a reader error regardless of suffix, not a
+    clean unknown_profile pass."""
+    missing = str(tmp_path / f"no-such-file{suffix}")
+    rep = scanner.scan(missing, model_id="deepseek-v4")
+    assert rep.structure == "anomaly"
+    assert any("reader_error" in a for a in rep.anomalies), rep.anomalies
+    assert not rep.ok
+
+    rep = scanner.validate("deepseek-v4", missing)
+    assert rep.structure == "anomaly"
+    assert any("reader_error" in a for a in rep.anomalies), rep.anomalies
+    assert not rep.ok
+
+    assert pickle_scan.scan_path(missing).exploit != "clean"
+
+
+def test_cli_missing_path_is_usage_error(tmp_path):
+    missing = str(tmp_path / "missing.safetensors")
+    for args in (("scan", missing), ("validate", "deepseek-v4", missing)):
+        proc = _run_cli(*args)
+        assert proc.returncode == 2
+        assert "Traceback" not in proc.stderr
+
+
+def test_programmatic_scan_example_missing_path_exits_nonzero(tmp_path):
+    repo_root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root / "src")
+    proc = subprocess.run(
+        [sys.executable, str(repo_root / "examples" / "programmatic_scan.py"), str(tmp_path / "missing")],
+        capture_output=True, text=True, env=env,
+    )
+    assert proc.returncode != 0
+
+
+# --- validate with an explicit profile on non-weight input (m23) --------------
+
+def test_validate_pickle_only_dir_is_anomaly(pickle_only_dir):
+    rep = scanner.validate("deepseek-v4", pickle_only_dir)
+    assert rep.structure == "anomaly"
+    assert any("reader_error" in a for a in rep.anomalies), rep.anomalies
+    assert not rep.ok
+
+    proc = _run_cli("validate", "--json", "deepseek-v4", pickle_only_dir)
+    assert proc.returncode == 1
+    assert "Traceback" not in proc.stderr
+    obj = json.loads(proc.stdout)
+    assert obj["structure"] == "anomaly"
+    assert any("reader_error" in a for a in obj["anomalies"])
+
+    proc = _run_cli("validate", "deepseek-v4", pickle_only_dir)
+    assert proc.returncode == 1
+    assert "overall: OK" not in proc.stdout
+
+
+def test_validate_noncontainer_file_is_anomaly(tmp_path):
+    notes = tmp_path / "notes.txt"
+    notes.write_text("plain text", encoding="utf-8")
+    rep = scanner.validate("deepseek-v4", str(notes))
+    assert rep.structure == "anomaly"
+    assert any("reader_error" in a for a in rep.anomalies), rep.anomalies
+    assert not rep.ok
+
+    proc = _run_cli("validate", "--json", "deepseek-v4", str(notes))
+    assert proc.returncode == 1
+    assert "Traceback" not in proc.stderr
+    obj = json.loads(proc.stdout)
+    assert obj["structure"] == "anomaly"
+    assert any("reader_error" in a for a in obj["anomalies"])
+
+
 def test_cli_unknown_profile_is_usage_error(deepseek_safetensors):
     """An explicitly requested profile id that no profile registers is a usage
     error (exit 2) naming the valid ids — not a silent unknown_profile pass."""
@@ -304,4 +436,4 @@ def test_cli_scan_suspect_pickle_exits_nonzero(mixed_model_dir):
 def test_cli_version():
     proc = _run_cli("--version")
     assert proc.returncode == 0
-    assert "0.4.0" in proc.stdout
+    assert "0.5.0" in proc.stdout
