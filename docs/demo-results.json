@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "source_revision": "ec53d373df7922b00b68acb779758ca3df3e580a",
+  "source_revision": "e3eb0870dd419cc5476a639e534e6c54689d55ab",
   "scope": "A tiny real F32 safetensors file and an explicit demo-only profile exercise header parsing and structural validation. No model-specific profile accuracy, exploit scan or provenance verification is claimed.",
   "steps": [
     {
